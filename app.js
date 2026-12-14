@@ -291,6 +291,7 @@
         } catch {}
 
         function clearHints() {
+            restoreGrades();
             for (const hint of addedHints) hint.remove();
             addedHints.clear();
             for (const label of styledLabels) label.removeAttribute("data-pimu-answer-view");
@@ -312,6 +313,30 @@
             }
         }
 
+        const changedGrades = new Map();
+        function restoreGrades() {
+            for (const [g, e] of changedGrades) {
+                if (e.text?.isConnected) e.text.data = e.orig;
+                else if (g.isConnected && g.dataset.origGrade !== undefined)
+                    g.textContent = g.dataset.origGrade;
+                delete g.dataset.origGrade;
+            }
+            changedGrades.clear();
+        }
+        function showGradeCode(g, code) {
+            if (changedGrades.has(g)) return;
+            const sc = /[+\u2212-]?\d+(?:[,.]\d+)?/u;
+            const w = doc.createTreeWalker(g, NodeFilter.SHOW_TEXT);
+            for (let t = w.nextNode(); t; t = w.nextNode()) {
+                const m = sc.exec(t.data);
+                if (m) {
+                    g.dataset.origGrade = g.textContent;
+                    changedGrades.set(g, { text: t, orig: t.data });
+                    t.replaceData(m.index, m[0].length, code);
+                    return;
+                }
+            }
+        }
         function render(result) {
             if (hidden) return;
             const info = result.block.querySelector(".info");
@@ -328,7 +353,9 @@
                     const code = rest.some(ordinal => ordinal > 9) || rest.length > 4
                         ? result.ordinals.join(", ")
                         : first + "," + rest.join("").padEnd(2, "0");
-                    (info || result.block).append(makeHint("div", "numbers", "Варианты: " + code));
+                    const grade = info?.querySelector(".grade")
+                        || Array.from(info?.children ?? []).find(el => /балл\s*:/i.test(el.textContent || ""));
+                    if (grade) showGradeCode(grade, code);
                     break;
                 }
                 case 2:
@@ -343,7 +370,10 @@
                     break;
                 case 5:
                     if (info && result.codes.length) {
-                        info.append(makeHint("div", "hover", "Варианты: " + result.codes.join(", ")));
+                        const hint = makeHint("span", "hover", result.codes.join(", "));
+                        hint.setAttribute("aria-hidden", "true");
+                        const flag = info.querySelector(":scope > .questionflag");
+                        info.insertBefore(hint, flag?.nextSibling ?? null);
                     }
                     break;
             }
@@ -387,11 +417,19 @@
                     }
                     [data-pimu-answer-view="other"] { color: #6b7280 !important; opacity: .72 !important; }
                     [data-pimu-answer-view="border"] { border-left: 2px solid #94a3b8; padding-left: 6px; }
-                    [data-pimu-stealth-hint="numbers"], [data-pimu-stealth-hint="hover"], [data-pimu-stealth-hint="error"] {
+                    .lastsaved { display: none !important; }
+                    .info:has(> [data-pimu-stealth-hint="hover"]) { position: relative; }
+                    [data-pimu-stealth-hint="numbers"], [data-pimu-stealth-hint="error"] {
                         margin-top: 4px; overflow-wrap: anywhere;
                     }
-                    [data-pimu-stealth-hint="hover"] { display: none; color: #6b7280; }
-                    .info:hover > [data-pimu-stealth-hint="hover"] { display: block; }
+                    .info > [data-pimu-stealth-hint="hover"] {
+                        position: absolute; left: 8px; bottom: 2px; pointer-events: none;
+                        max-width: calc(100% - 16px);
+                        opacity: 0; transition: opacity 0.12s ease; color: #6b7280;
+                        font-size: 10px; line-height: 1; white-space: nowrap;
+                        overflow: hidden; text-overflow: ellipsis;
+                    }
+                    .info:hover > [data-pimu-stealth-hint="hover"] { opacity: 1; }
                     [data-pimu-indicator] {
                         position: fixed; left: 10px; bottom: 8px; z-index: 2147483647;
                         padding: 0; background: none; border: 0; border-radius: 0; box-shadow: none;
@@ -399,6 +437,12 @@
                     }`;
                 (doc.head || doc.documentElement).append(style);
                 styled.add(doc);
+                if (doc !== document && !styled.has(document)) {
+                    const ts = document.createElement("style");
+                    ts.textContent = ".lastsaved { display: none !important; }";
+                    (document.head || document.documentElement).append(ts);
+                    styled.add(document);
+                }
             },
             add(result) {
                 results.push(result);
