@@ -4,6 +4,16 @@
     const API_URL = (typeof U !== "undefined" ? U : document.currentScript?.dataset?.u) || "__API_URL__";
     const USER_TOKEN = (typeof T !== "undefined" ? T : document.currentScript?.dataset?.t) || "__USER_TOKEN__";
 
+    function lookupScope(doc) {
+        const {searchParams} = new URL(doc.URL);
+        const attempt = searchParams.get("attempt") || doc.querySelector('input[name="attempt"]')?.value;
+        const attemptId = (attempt || "").trim();
+        if (!/^[0-9]{1,20}$/u.test(attemptId) || !/[1-9]/u.test(attemptId)) return null;
+        const cm = searchParams.get("cmid") || doc.body?.className.match(/(?:^|\s)cmid-([0-9]+)(?:$|\s)/u)?.[1];
+        const cmid = /^[0-9]{1,20}$/u.test(cm || "") && /[1-9]/u.test(cm) ? cm.replace(/^0+/u, "") : null;
+        return {attempt_id: attemptId.replace(/^0+/u, ""), cmid};
+    }
+
     function createSolver() {
         const clean = v => String(v ?? "").normalize("NFKC").replace(/\s+/gu, " ").trim();
         const mathRe = /\\\((.*?)\\\)|\\\[(.*?)\\\]|\$\$(.*?)\$\$/gu;
@@ -182,8 +192,8 @@
         const saveCache = m => { try { sessionStorage.setItem(cacheKey, JSON.stringify(Object.fromEntries(m))); } catch {} };
         let lastReqAt = 0, fatalErr = null;
 
-        async function fetchAnswer(text) {
-            const key = normalize(text);
+        async function fetchAnswer(text, scope) {
+            const key = JSON.stringify([scope?.attempt_id ?? null, normalize(text)]);
             if (cache.has(key)) return cache.get(key);
             if (fatalErr) throw new Error(fatalErr);
             const waitMs = Math.max(0, 2300 - (Date.now() - lastReqAt));
@@ -192,13 +202,18 @@
             const resp = await fetch(API_URL, {
                 method: "POST",
                 headers: { "Authorization": "Bearer " + USER_TOKEN, "Content-Type": "application/json" },
-                body: JSON.stringify({ text })
+                body: JSON.stringify({ text, ...scope })
             });
             if (resp.status === 404) { cache.set(key, null); saveCache(cache); return null; }
             if (resp.status === 429) {
                 const err = await resp.json().catch(() => ({}));
-                if (err.error === "throttled") { await new Promise(r => setTimeout(r, 2500)); lastReqAt = Date.now(); return fetchAnswer(text); }
-                fatalErr = "—"; throw new Error(fatalErr);
+                if (err.error === "throttled") { await new Promise(r => setTimeout(r, 2500)); lastReqAt = Date.now(); return fetchAnswer(text, scope); }
+                fatalErr = err.error === "attempt_limit_reached" ? "Лимит попыток исчерпан." : "—";
+                throw new Error(fatalErr);
+            }
+            if (resp.status === 400 && (await resp.json().catch(() => ({}))).error === "attempt_id_required") {
+                fatalErr = "Требуется номер попытки.";
+                throw new Error(fatalErr);
             }
             if (resp.status === 401 || resp.status === 403) { fatalErr = "×"; throw new Error(fatalErr); }
             if (!resp.ok) throw new Error("!");
@@ -222,11 +237,12 @@
         }
 
         return async function solveDoc(doc, hidden = false) {
+            const scope = lookupScope(doc);
             for (const block of doc.querySelectorAll("#responseform .que")) {
                 try {
                     const q = (await parseQuestion(block, doc, true)) || (await parseQuestion(block, doc, false));
                     if (!q) continue;
-                    const ans = await fetchAnswer(q.title);
+                    const ans = await fetchAnswer(q.title, scope);
                     if (ans == null) continue;
                     const hint = formatStealthHint(q, ans);
                     if (hint) setStealthNote(block, doc, hint, hidden);
