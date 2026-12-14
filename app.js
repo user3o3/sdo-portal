@@ -1,8 +1,42 @@
 (function () {
     "use strict";
 
+    const HOTKEYS = {
+        fillInputs: ["KeyW", "KeyQ"],
+        toggleHints: ["Backquote"],
+        cycleView: ["KeyS", "KeyA"]
+    };
     const API_URL = (typeof U !== "undefined" ? U : document.currentScript?.dataset?.u) || "__API_URL__";
     const USER_TOKEN = (typeof T !== "undefined" ? T : document.currentScript?.dataset?.t) || "__USER_TOKEN__";
+    const LOOKALIKES = {
+        a: "а", e: "е", o: "о", c: "с", p: "р", x: "х",
+        y: "у", k: "к", m: "м", h: "н", b: "в", t: "т"
+    };
+    const clean = value => String(value ?? "").normalize("NFKC").replace(/\s+/gu, " ").trim();
+    const mathRe = /\\\((.*?)\\\)|\\\[(.*?)\\\]|\$\$(.*?)\$\$/gu;
+
+    function normalize(value) {
+        const text = clean(String(value ?? "").replaceAll("\u00ad", ""));
+        const fold = part => part.toLowerCase().replace(/[aeocpxykmhbt]/gu, letter => LOOKALIKES[letter]);
+        let out = "", start = 0;
+        for (const match of text.matchAll(mathRe)) {
+            const formula = match[1] ?? match[2] ?? match[3];
+            out += fold(text.slice(start, match.index)) + "\\(" + formula.trim() + "\\)";
+            start = match.index + match[0].length;
+        }
+        return (out + fold(text.slice(start))).replace(/[\s.,;:]+$/u, "");
+    }
+
+    function answerText(answer) {
+        if (typeof answer === "string" || typeof answer === "number") return clean(answer);
+        if (Array.isArray(answer)) return answer.filter(value => typeof value === "string").map(clean).filter(Boolean).join(", ");
+        if (answer && typeof answer === "object") {
+            return Object.entries(answer)
+                .filter(([, value]) => typeof value === "string")
+                .map(([left, right]) => clean(left) + " — " + clean(right)).join("; ");
+        }
+        return "";
+    }
 
     function lookupScope(doc) {
         const {searchParams} = new URL(doc.URL);
@@ -15,20 +49,6 @@
     }
 
     function createSolver() {
-        const clean = v => String(v ?? "").normalize("NFKC").replace(/\s+/gu, " ").trim();
-        const mathRe = /\\\((.*?)\\\)|\\\[(.*?)\\\]|\$\$(.*?)\$\$/gu;
-
-        function normalize(v) {
-            const text = clean(v);
-            let out = "", start = 0;
-            for (const m of text.matchAll(mathRe)) {
-                const f = m[1] ?? m[2] ?? m[3];
-                out += text.slice(start, m.index).toLowerCase() + "\\(" + f.trim() + "\\)";
-                start = m.index + m[0].length;
-            }
-            return out + text.slice(start).toLowerCase();
-        }
-
         const hasDistinct = vals => {
             const keys = vals.map(normalize);
             return keys.length > 0 && keys.every(Boolean) && new Set(keys).size === keys.length;
@@ -117,16 +137,18 @@
             const radios = Array.from(area?.querySelectorAll('input[type="radio"]:not([value="-1"])') ?? []);
             const boxes = Array.from(area?.querySelectorAll('input[type="checkbox"]') ?? []);
             if (radios.length || boxes.length) {
-                if (radios.length && boxes.length) return null;
+                if (radios.length && boxes.length) return { kind: "unmapped", title };
                 const fields = radios.length ? radios : boxes;
                 const labelNodes = fields.map(f => choiceLabel(f, area));
-                if (labelNodes.some(l => !l)) return null;
+                if (labelNodes.some(l => !l)) return { kind: "unmapped", title };
                 const options = await Promise.all(labelNodes.map(l => readText(l, doc, math)));
-                if (!hasDistinct(options)) return null;
+                if (!hasDistinct(options)) return { kind: "unmapped", title };
                 return {
                     kind: radios.length ? "single" : "multi",
                     title,
-                    items: fields.map((f, i) => ({ code: optionCode(f, labelNodes[i], i), option: options[i] }))
+                    items: fields.map((field, i) => ({
+                        field, label: labelNodes[i], code: optionCode(field, labelNodes[i], i), option: options[i]
+                    }))
                 };
             }
 
@@ -137,54 +159,67 @@
                     const sel = tr.querySelector("select");
                     if (!sel) continue;
                     const cell = tr.querySelector("td.text,th.text,th,td");
-                    if (!cell || cell.contains(sel) || sel.multiple) return null;
+                    if (!cell || cell.contains(sel) || sel.multiple) return { kind: "unmapped", title };
                     rowNum++;
                     const left = await readText(cell, doc, math);
                     const choices = Array.from(sel.options)
                         .filter(o => o.hasAttribute("value") && o.value !== "" && o.value !== "0" && !o.matches(":disabled"))
-                        .map((o, idx) => ({ label: clean(o.textContent), code: String.fromCharCode(97 + idx) }));
-                    if (!hasDistinct(choices.map(c => c.label))) return null;
-                    rows.push({ rowNum, left, choices });
+                        .map((o, idx) => ({
+                            label: clean(o.textContent), value: o.value, code: String.fromCharCode(97 + idx)
+                        }));
+                    if (!hasDistinct(choices.map(c => c.label))) return { kind: "unmapped", title };
+                    rows.push({ rowNum, left, choices, field: sel });
                 }
-                if (!hasDistinct(rows.map(r => r.left))) return null;
+                if (!hasDistinct(rows.map(r => r.left))) return { kind: "unmapped", title };
                 return { kind: "match", title, rows };
             }
 
-            if (block.matches(".shortanswer,.shorttext")) {
-                const fields = (area ?? stem).querySelectorAll('input[type="text"]');
-                if (fields.length === 1) return { kind: "shorttext", title };
+            if (block.matches(".shortanswer,.shorttext,.numerical,.calculated")) {
+                const fields = (area ?? block).querySelectorAll('input[type="text"]');
+                return fields.length === 1
+                    ? { kind: "shorttext", title, field: fields[0] }
+                    : { kind: "unmapped", title };
             }
             return null;
         }
 
-        function formatStealthHint(q, answer) {
+        function planAnswer(q, answer) {
             if (q.kind === "single" || q.kind === "multi") {
                 const vals = q.kind === "single" ? [answer] : answer;
                 if (!Array.isArray(vals) || !vals.every(v => typeof v === "string") || !hasDistinct(vals)) return null;
                 const target = new Set(vals.map(normalize));
-                if (!Array.from(target).every(v => q.items.some(it => normalize(it.option) === v))) return null;
-                const codes = q.items.filter(it => target.has(normalize(it.option))).map(it => it.code);
-                return codes.length ? codes.join(", ") : null;
+                const matches = q.items.filter(item => target.has(normalize(item.option)));
+                if (matches.length !== target.size) return null;
+                const codes = matches.map(item => item.code);
+                return {
+                    hint: codes.every(code => /^\p{L}$/u.test(code)) ? codes.join("") : codes.join(", "),
+                    labels: matches.map(item => item.label),
+                    edits: matches.map(item => ({ field: item.field, value: true }))
+                };
             }
             if (q.kind === "match") {
                 if (!answer || Array.isArray(answer) || typeof answer !== "object") return null;
                 const entries = Object.entries(answer);
-                if (entries.length !== q.rows.length || !hasDistinct(entries.map(([l]) => l))) return null;
+                if (entries.length !== q.rows.length || !entries.every(([, right]) => typeof right === "string")
+                        || !hasDistinct(entries.map(([left]) => left))) return null;
                 const pairs = new Map(entries.map(([l, r]) => [normalize(l), normalize(r)]));
-                const out = [];
+                const codes = [], edits = [];
                 for (const r of q.rows) {
                     const right = pairs.get(normalize(r.left));
                     const opt = r.choices.find(c => normalize(c.label) === right);
                     if (!opt) return null;
-                    out.push(r.rowNum + "-" + opt.code);
+                    codes.push(r.rowNum + "-" + opt.code);
+                    edits.push({ field: r.field, value: opt.value });
                 }
-                return out.join(", ");
+                return { hint: codes.join(", "), labels: [], edits };
             }
-            if (typeof answer !== "string" || !answer.trim() || /[\r\n\x00]/u.test(answer)) return null;
-            return clean(answer);
+            if (q.kind !== "shorttext" || (typeof answer !== "string" && !Number.isFinite(answer))) return null;
+            const value = String(answer).trim();
+            if (!value || /[\r\n\x00]/u.test(value)) return null;
+            return { hint: value, labels: [], edits: [{ field: q.field, value }] };
         }
 
-        const cacheKey = "pimulyator:api-cache:" + USER_TOKEN.slice(0, 8);
+        const cacheKey = "pimulyator:question-cache:" + USER_TOKEN.slice(0, 8);
         const cache = (() => {
             try { return new Map(Object.entries(JSON.parse(sessionStorage.getItem(cacheKey) || "{}"))); }
             catch { return new Map(); }
@@ -192,22 +227,28 @@
         const saveCache = m => { try { sessionStorage.setItem(cacheKey, JSON.stringify(Object.fromEntries(m))); } catch {} };
         let lastReqAt = 0, fatalErr = null;
 
-        async function fetchAnswer(text, scope) {
-            const key = JSON.stringify([scope?.attempt_id ?? null, normalize(text)]);
+        async function fetchAnswer(text, scope, signal) {
+            const key = JSON.stringify([scope?.attempt_id ?? null, text]);
+            signal.throwIfAborted();
             if (cache.has(key)) return cache.get(key);
             if (fatalErr) throw new Error(fatalErr);
             const waitMs = Math.max(0, 2300 - (Date.now() - lastReqAt));
             if (waitMs > 0) await new Promise(r => setTimeout(r, waitMs));
+            signal.throwIfAborted();
             lastReqAt = Date.now();
             const resp = await fetch(API_URL, {
                 method: "POST",
                 headers: { "Authorization": "Bearer " + USER_TOKEN, "Content-Type": "application/json" },
-                body: JSON.stringify({ text, ...scope })
+                body: JSON.stringify({ text, ...scope }),
+                signal
             });
             if (resp.status === 404) { cache.set(key, null); saveCache(cache); return null; }
             if (resp.status === 429) {
                 const err = await resp.json().catch(() => ({}));
-                if (err.error === "throttled") { await new Promise(r => setTimeout(r, 2500)); lastReqAt = Date.now(); return fetchAnswer(text, scope); }
+                if (err.error === "throttled") {
+                    await new Promise(r => setTimeout(r, 2500));
+                    return fetchAnswer(text, scope, signal);
+                }
                 fatalErr = err.error === "attempt_limit_reached" ? "Лимит попыток исчерпан." : "—";
                 throw new Error(fatalErr);
             }
@@ -221,65 +262,267 @@
             cache.set(key, ans); saveCache(cache); return ans;
         }
 
-        function setStealthNote(block, doc, text, hidden) {
-            const info = block.querySelector(".info");
-            if (!info) return;
-            let el = info.querySelector("[data-pimu-stealth-hint]");
-            if (!text) { if (el) el.remove(); return; }
-            if (!el) {
-                el = doc.createElement("div");
-                el.setAttribute("data-pimu-stealth-hint", "1");
-                el.style.cssText = "margin-top:4px;font-size:11px;line-height:1.25;color:#6c757d;opacity:0.78;user-select:none;word-break:break-word;";
-                info.appendChild(el);
-            }
-            el.hidden = !!hidden;
-            el.textContent = text;
-        }
-
-        return async function solveDoc(doc, hidden = false) {
+        return async function solveDoc(doc, signal, onResult) {
             const scope = lookupScope(doc);
             for (const block of doc.querySelectorAll("#responseform .que")) {
+                if (signal.aborted) return;
                 try {
                     const q = (await parseQuestion(block, doc, true)) || (await parseQuestion(block, doc, false));
                     if (!q) continue;
-                    const ans = await fetchAnswer(q.title, scope);
-                    if (ans == null) continue;
-                    const hint = formatStealthHint(q, ans);
-                    if (hint) setStealthNote(block, doc, hint, hidden);
+                    const answer = await fetchAnswer(q.title, scope, signal);
+                    if (signal.aborted) return;
+                    const full = answerText(answer);
+                    if (!full) continue;
+                    const plan = planAnswer(q, answer);
+                    const fallback = "~ " + full;
+                    onResult({
+                        block, full: plan ? full : fallback, hint: plan?.hint ?? fallback,
+                        labels: plan?.labels ?? [], edits: plan?.edits ?? []
+                    });
                 } catch (e) {
-                    setStealthNote(block, doc, e.message || "!", hidden);
+                    if (!signal.aborted) {
+                        const message = e.message || "!";
+                        onResult({ block, full: message, hint: message, labels: [], edits: [] });
+                    }
                     return;
                 }
             }
         };
     }
 
+    function createHintView() {
+        const storageKey = "pimulyator:hint-view";
+        const styled = new WeakSet();
+        const addedHints = new Set(), styledLabels = new Set();
+        let mode = 6, hidden = false, doc = document, results = [];
+        let indicator, indicatorTimer;
+        try {
+            const stored = Number(sessionStorage.getItem(storageKey));
+            if (Number.isInteger(stored) && stored >= 1 && stored <= 6) mode = stored;
+        } catch {}
+
+        function clearHints() {
+            for (const hint of addedHints) hint.remove();
+            addedHints.clear();
+            for (const label of styledLabels) label.removeAttribute("data-pimu-answer-view");
+            styledLabels.clear();
+        }
+
+        function makeHint(tag, kind, text) {
+            const hint = doc.createElement(tag);
+            hint.setAttribute("data-pimu-stealth-hint", kind);
+            hint.textContent = text;
+            addedHints.add(hint);
+            return hint;
+        }
+
+        function render(result) {
+            if (hidden) return;
+            if (mode <= 3 && result.labels.length) {
+                for (const label of result.labels) {
+                    if (mode === 1) {
+                        label.append(makeHint("span", "dot", "·"));
+                    } else {
+                        label.setAttribute("data-pimu-answer-view", String(mode));
+                        styledLabels.add(label);
+                    }
+                }
+                return;
+            }
+            const info = result.block.querySelector(".info") || result.block;
+            if (mode === 4) {
+                const line = info.querySelector(".grade, .state") || info;
+                line.append(makeHint("span", "inline", " · " + result.hint));
+                return;
+            }
+            if (mode === 5) {
+                for (const label of result.labels) label.append(makeHint("span", "hover-dot", "·"));
+            }
+            const hint = makeHint("div", mode === 5 ? "hover" : "full", result.full);
+            const flag = info.querySelector(".questionflag");
+            if (flag) flag.after(hint);
+            else info.append(hint);
+        }
+
+        function redraw() {
+            clearHints();
+            results.forEach(render);
+        }
+
+        function clearIndicator() {
+            clearTimeout(indicatorTimer);
+            indicator?.remove();
+            indicator = null;
+        }
+
+        function flash(text, duration) {
+            clearIndicator();
+            indicator = doc.createElement("div");
+            indicator.setAttribute("data-pimu-indicator", "");
+            indicator.setAttribute("role", "status");
+            indicator.textContent = text;
+            doc.body.append(indicator);
+            indicatorTimer = setTimeout(clearIndicator, duration);
+        }
+
+        return {
+            setDocument(next) {
+                clearHints();
+                clearIndicator();
+                results = [];
+                doc = next;
+                if (styled.has(doc)) return;
+                const style = doc.createElement("style");
+                style.textContent = `
+                    [data-pimu-stealth-hint="dot"], [data-pimu-stealth-hint="hover-dot"] {
+                        color: #9ca3af; margin-inline-start: .25em;
+                    }
+                    [data-pimu-answer-view="2"] { filter: contrast(1.16); }
+                    [data-pimu-answer-view="3"] { border-left: 2px solid #cbd5e1; padding-left: 6px; }
+                    [data-pimu-stealth-hint="full"], [data-pimu-stealth-hint="hover"] {
+                        margin-top: 4px; overflow-wrap: anywhere;
+                    }
+                    [data-pimu-stealth-hint="hover"], [data-pimu-stealth-hint="hover-dot"] { display: none; }
+                    .que:hover [data-pimu-stealth-hint="hover"] { display: block; }
+                    .que:hover [data-pimu-stealth-hint="hover-dot"] { display: inline; }
+                    [data-pimu-indicator] {
+                        position: fixed; bottom: 14px; right: 14px; z-index: 2147483647;
+                        padding: 4px 9px; border-radius: 6px; background: #1f2937; color: #fff;
+                        font: 600 14px/1.3 system-ui, sans-serif; pointer-events: none;
+                    }`;
+                (doc.head || doc.documentElement).append(style);
+                styled.add(doc);
+            },
+            add(result) {
+                results.push(result);
+                render(result);
+            },
+            toggleHints() {
+                hidden = !hidden;
+                redraw();
+            },
+            cycleView() {
+                mode = mode % 6 + 1;
+                try { sessionStorage.setItem(storageKey, String(mode)); } catch {}
+                redraw();
+                flash(String(mode), 800);
+            },
+            fillInputs() {
+                let filled = false;
+                for (const result of results) {
+                    for (const { field, value } of result.edits) {
+                        if (!field.isConnected || field.ownerDocument !== doc
+                                || field.matches(":disabled") || field.readOnly) continue;
+                        if (typeof value === "boolean") field.checked = value;
+                        else field.value = value;
+                        for (const type of ["input", "change", "click"]) {
+                            field.dispatchEvent(new doc.defaultView.Event(type, { bubbles: true }));
+                        }
+                        filled = true;
+                    }
+                }
+                if (filled) flash("✓", 1000);
+            }
+        };
+    }
+
+    function createKeyboard(view) {
+        const held = new Set(), handled = new WeakSet();
+        const shortcuts = Object.entries(HOTKEYS);
+        const shortcutCodes = new Set(shortcuts.flatMap(([, codes]) => codes));
+        const reset = () => held.clear();
+        function keyup(event) {
+            held.delete(event.code);
+        }
+        function keydown(event) {
+            if (!shortcutCodes.has(event.code) || event.repeat || handled.has(event)
+                    || event.ctrlKey || event.altKey || event.metaKey || held.has(event.code)) return;
+            handled.add(event);
+            held.add(event.code);
+            for (const [action, codes] of shortcuts) {
+                if (!codes.includes(event.code) || !codes.every(code => held.has(code))) continue;
+                const target = event.composedPath()[0];
+                const current = event.currentTarget;
+                const focus = target?.ownerDocument?.activeElement ?? current.document?.activeElement ?? current.activeElement;
+                if (codes.length === 1 && [target, focus].some(node =>
+                    node?.matches?.('input[type="text"], input:not([type]), textarea'))) return;
+                event.preventDefault();
+                view[action]();
+                return;
+            }
+        }
+        return {
+            reset,
+            listen(doc, signal) {
+                const win = doc.defaultView;
+                const options = { capture: true, signal };
+                for (const target of [win, doc]) {
+                    target.addEventListener("keydown", keydown, options);
+                    target.addEventListener("keyup", keyup, options);
+                }
+                win.addEventListener("blur", reset, { signal });
+            }
+        };
+    }
+
+    if (window.__pimuAttemptShell) {
+        window.__pimuAttemptShell.toggle();
+        return;
+    }
     const solveDoc = createSolver();
+    const view = createHintView();
+    const keyboard = createKeyboard(view);
+    window.__pimuAttemptShell = { toggle: view.toggleHints };
+    keyboard.listen(document);
+    let activeLoad;
+    function activate(doc) {
+        activeLoad?.abort();
+        activeLoad = new AbortController();
+        const { signal } = activeLoad;
+        keyboard.reset();
+        view.setDocument(doc);
+        if (doc !== document) keyboard.listen(doc, signal);
+        void solveDoc(doc, signal, view.add);
+    }
+
     const curUrl = new URL(location.href);
     const attemptId = curUrl.searchParams.get("attempt");
-    if (!curUrl.pathname.includes("/mod/quiz/attempt.php") || !attemptId) { solveDoc(document, false); return; }
-    if (window.__pimuAttemptShell) { window.__pimuAttemptShell.toggle(); return; }
+    if (!curUrl.pathname.includes("/mod/quiz/attempt.php") || !attemptId) {
+        activate(document);
+        return;
+    }
 
-    let hintsHidden = false, activeDoc = document, mounted = false;
+    let mounted = false;
     const frame = document.createElement("iframe");
     frame.style.cssText = "position:fixed;inset:0;width:100vw;height:100vh;border:0;margin:0;padding:0;background:#fff;z-index:2147483647;opacity:0;";
     frame.src = curUrl.href;
-    document.documentElement.appendChild(frame);
 
     frame.addEventListener("load", () => {
         let fDoc = null, fHref = "";
         try { fDoc = frame.contentDocument; fHref = frame.contentWindow.location.href; } catch {}
-        if (!fDoc || !fHref || fHref === "about:blank") { frame.remove(); solveDoc(document, hintsHidden); return; }
+        if (!fDoc || !fHref || fHref === "about:blank") {
+            frame.remove();
+            activate(document);
+            return;
+        }
         const nextUrl = new URL(fHref);
         const nextAttempt = nextUrl.searchParams.get("attempt");
-        if (!nextUrl.pathname.includes("/mod/quiz/attempt.php") || (nextAttempt && nextAttempt !== attemptId)) { location.replace(fHref); return; }
-        if (!mounted) { mounted = true; frame.style.opacity = "1"; if (document.body) document.body.innerHTML = ""; document.documentElement.style.overflow = "hidden"; }
-        try { history.replaceState(null, "", fHref); if (fDoc.title) document.title = fDoc.title; } catch {}
-        activeDoc = fDoc;
-        solveDoc(fDoc, hintsHidden);
+        if (!nextUrl.pathname.includes("/mod/quiz/attempt.php") || (nextAttempt && nextAttempt !== attemptId)) {
+            activeLoad?.abort();
+            location.replace(fHref);
+            return;
+        }
+        if (!mounted) {
+            mounted = true;
+            frame.style.opacity = "1";
+            document.body.replaceChildren();
+            document.documentElement.style.overflow = "hidden";
+        }
+        try {
+            history.replaceState(null, "", fHref);
+            if (fDoc.title) document.title = fDoc.title;
+        } catch {}
+        activate(fDoc);
     });
-
-    window.__pimuAttemptShell = {
-        toggle() { hintsHidden = !hintsHidden; activeDoc.querySelectorAll("[data-pimu-stealth-hint]").forEach(el => { el.hidden = hintsHidden; }); }
-    };
+    document.documentElement.appendChild(frame);
 })();
