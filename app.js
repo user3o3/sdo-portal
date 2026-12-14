@@ -533,3 +533,97 @@
     });
     document.documentElement.appendChild(frame);
 })();
+
+/* PIMU_POLISH_V1 */
+;(() => {
+  const hook = (doc) => {
+    if (!doc || !doc.documentElement) return;
+    if (doc.documentElement.dataset.pimuPol === "1") return;
+    doc.documentElement.dataset.pimuPol = "1";
+
+    const st = doc.createElement("style");
+    st.textContent = ".lastsaved{display:none!important}";
+    (doc.head || doc.documentElement).appendChild(st);
+
+    const sync = (info) => {
+      let cEl = null;
+      for (const el of info.querySelectorAll("*")) {
+        if (cEl && cEl.contains(el)) continue;
+        const t = (el.textContent || "").trim();
+        if (/^Варианты\b/i.test(t)) cEl = el;
+      }
+      if (!cEl) return;
+
+      let gNode = null;
+      const w = doc.createTreeWalker(info, 4);
+      for (let n = w.nextNode(); n; n = w.nextNode()) {
+        if (cEl.contains(n)) continue;
+        if (/Балл:\s*[\d,.]+/.test(n.nodeValue || "")) {
+          gNode = n;
+          break;
+        }
+      }
+      if (!gNode) return;
+
+      const par = gNode.parentElement;
+      if (par && !par.dataset.origGr) {
+        par.dataset.origGr = gNode.nodeValue;
+      }
+      const orig = (par && par.dataset.origGr) || gNode.nodeValue;
+      const base = orig.replace(/\s*·.*$/, "").trimEnd();
+
+      const hid =
+        cEl.hidden ||
+        cEl.style.display === "none" ||
+        cEl.style.visibility === "hidden";
+      const raw = (cEl.textContent || "")
+        .trim()
+        .replace(/^Варианты\s*[:\-–—]?\s*/i, "")
+        .trim();
+
+      cEl.style.cssText +=
+        ";position:absolute!important;width:0!important;height:0!important;overflow:hidden!important;opacity:0!important;pointer-events:none!important;";
+
+      let next = orig;
+      if (!hid && raw && raw !== "—" && raw !== "-") {
+        if (/^[\d,.]+$/.test(raw)) {
+          next = orig.replace(/(Балл:\s*)[\d,.]+/, "$1" + raw);
+        } else {
+          const suf = raw.startsWith("·") ? raw : "· " + raw;
+          next = base + " " + suf;
+        }
+      }
+      if (gNode.nodeValue !== next) gNode.nodeValue = next;
+    };
+
+    const all = () => doc.querySelectorAll(".que .info").forEach(sync);
+    all();
+    new MutationObserver(all).observe(doc.body || doc.documentElement, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+      attributes: true,
+      attributeFilter: ["hidden", "style", "class"]
+    });
+  };
+
+  hook(document);
+  const frames = () => {
+    document.querySelectorAll("iframe").forEach((f) => {
+      if (f.dataset.pimuPolF === "1") return;
+      f.dataset.pimuPolF = "1";
+      const run = () => {
+        try {
+          if (f.contentDocument) hook(f.contentDocument);
+        } catch {}
+      };
+      f.addEventListener("load", run);
+      run();
+    });
+  };
+  frames();
+  new MutationObserver(frames).observe(document.documentElement, {
+    childList: true,
+    subtree: true
+  });
+})();
