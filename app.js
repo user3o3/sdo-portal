@@ -27,17 +27,6 @@
         return (out + fold(text.slice(start))).replace(/[\s.,;:]+$/u, "");
     }
 
-    function answerText(answer) {
-        if (typeof answer === "string" || typeof answer === "number") return clean(answer);
-        if (Array.isArray(answer)) return answer.filter(value => typeof value === "string").map(clean).filter(Boolean).join(", ");
-        if (answer && typeof answer === "object") {
-            return Object.entries(answer)
-                .filter(([, value]) => typeof value === "string")
-                .map(([left, right]) => clean(left) + " — " + clean(right)).join("; ");
-        }
-        return "";
-    }
-
     function lookupScope(doc) {
         const {searchParams} = new URL(doc.URL);
         const attempt = searchParams.get("attempt") || doc.querySelector('input[name="attempt"]')?.value;
@@ -123,7 +112,8 @@
             const row = field.closest(".r0,.r1") || labelNode?.parentElement;
             const numEl = row?.querySelector(".answernumber") || labelNode?.querySelector(".answernumber");
             const raw = numEl?.textContent?.replace(/[.\s):]+$/g, "").trim();
-            return raw || String.fromCharCode(97 + index);
+            if (/^(?:\p{L}|[0-9]{1,3})$/u.test(raw ?? "")) return raw;
+            return index < 26 ? String.fromCharCode(97 + index) : String(index + 1);
         }
 
         async function parseQuestion(block, doc, math = true) {
@@ -147,7 +137,8 @@
                     kind: radios.length ? "single" : "multi",
                     title,
                     items: fields.map((field, i) => ({
-                        field, label: labelNodes[i], code: optionCode(field, labelNodes[i], i), option: options[i]
+                        field, label: labelNodes[i], ordinal: i + 1,
+                        code: optionCode(field, labelNodes[i], i), option: options[i]
                     }))
                 };
             }
@@ -190,10 +181,12 @@
                 const target = new Set(vals.map(normalize));
                 const matches = q.items.filter(item => target.has(normalize(item.option)));
                 if (matches.length !== target.size) return null;
-                const codes = matches.map(item => item.code);
+                const matched = new Set(matches);
                 return {
-                    hint: codes.every(code => /^\p{L}$/u.test(code)) ? codes.join("") : codes.join(", "),
+                    codes: matches.map(item => item.code),
+                    ordinals: matches.map(item => item.ordinal),
                     labels: matches.map(item => item.label),
+                    otherLabels: q.items.filter(item => !matched.has(item)).map(item => item.label),
                     edits: matches.map(item => ({ field: item.field, value: true }))
                 };
             }
@@ -211,12 +204,12 @@
                     codes.push(r.rowNum + "-" + opt.code);
                     edits.push({ field: r.field, value: opt.value });
                 }
-                return { hint: codes.join(", "), labels: [], edits };
+                return { codes, ordinals: [], labels: [], otherLabels: [], edits };
             }
             if (q.kind !== "shorttext" || (typeof answer !== "string" && !Number.isFinite(answer))) return null;
             const value = String(answer).trim();
             if (!value || /[\r\n\x00]/u.test(value)) return null;
-            return { hint: value, labels: [], edits: [{ field: q.field, value }] };
+            return { codes: [], ordinals: [], labels: [], otherLabels: [], edits: [{ field: q.field, value }] };
         }
 
         const cacheKey = "pimulyator:question-cache:" + USER_TOKEN.slice(0, 8);
@@ -271,18 +264,12 @@
                     if (!q) continue;
                     const answer = await fetchAnswer(q.title, scope, signal);
                     if (signal.aborted) return;
-                    const full = answerText(answer);
-                    if (!full) continue;
+                    if (answer == null) continue;
                     const plan = planAnswer(q, answer);
-                    const fallback = "~ " + full;
-                    onResult({
-                        block, full: plan ? full : fallback, hint: plan?.hint ?? fallback,
-                        labels: plan?.labels ?? [], edits: plan?.edits ?? []
-                    });
+                    if (plan) onResult({ block, ...plan });
                 } catch (e) {
                     if (!signal.aborted) {
-                        const message = e.message || "!";
-                        onResult({ block, full: message, hint: message, labels: [], edits: [] });
+                        onResult({ block, error: e?.message || "Ошибка поиска ответа" });
                     }
                     return;
                 }
@@ -292,13 +279,15 @@
 
     function createHintView() {
         const storageKey = "pimulyator:hint-view";
+        const modeCount = 5;
         const styled = new WeakSet();
         const addedHints = new Set(), styledLabels = new Set();
-        let mode = 6, hidden = false, doc = document, results = [];
+        let mode = 1, hidden = false, doc = document, results = [];
         let indicator, indicatorTimer;
         try {
             const stored = Number(sessionStorage.getItem(storageKey));
-            if (Number.isInteger(stored) && stored >= 1 && stored <= 6) mode = stored;
+            if (Number.isInteger(stored) && stored >= 1 && stored <= modeCount) mode = stored;
+            sessionStorage.setItem(storageKey, String(mode));
         } catch {}
 
         function clearHints() {
@@ -316,32 +305,48 @@
             return hint;
         }
 
+        function styleLabels(labels, style) {
+            for (const label of labels) {
+                label.setAttribute("data-pimu-answer-view", style);
+                styledLabels.add(label);
+            }
+        }
+
         function render(result) {
             if (hidden) return;
-            if (mode <= 3 && result.labels.length) {
-                for (const label of result.labels) {
-                    if (mode === 1) {
-                        label.append(makeHint("span", "dot", "·"));
-                    } else {
-                        label.setAttribute("data-pimu-answer-view", String(mode));
-                        styledLabels.add(label);
-                    }
+            const info = result.block.querySelector(".info");
+            if (result.error) {
+                const status = makeHint("div", "error", result.error);
+                status.setAttribute("role", "status");
+                (info || result.block).append(status);
+                return;
+            }
+            switch (mode) {
+                case 1: {
+                    if (!result.ordinals.length) break;
+                    const [first, ...rest] = result.ordinals;
+                    const code = rest.some(ordinal => ordinal > 9) || rest.length > 4
+                        ? result.ordinals.join(", ")
+                        : first + "," + rest.join("").padEnd(2, "0");
+                    (info || result.block).append(makeHint("div", "numbers", "Варианты: " + code));
+                    break;
                 }
-                return;
+                case 2:
+                    for (const label of result.labels) label.append(makeHint("span", "dot", "."));
+                    break;
+                case 3:
+                    styleLabels(result.labels, "correct");
+                    styleLabels(result.otherLabels, "other");
+                    break;
+                case 4:
+                    styleLabels(result.labels, "border");
+                    break;
+                case 5:
+                    if (info && result.codes.length) {
+                        info.append(makeHint("div", "hover", "Варианты: " + result.codes.join(", ")));
+                    }
+                    break;
             }
-            const info = result.block.querySelector(".info") || result.block;
-            if (mode === 4) {
-                const line = info.querySelector(".grade, .state") || info;
-                line.append(makeHint("span", "inline", " · " + result.hint));
-                return;
-            }
-            if (mode === 5) {
-                for (const label of result.labels) label.append(makeHint("span", "hover-dot", "·"));
-            }
-            const hint = makeHint("div", mode === 5 ? "hover" : "full", result.full);
-            const flag = info.querySelector(".questionflag");
-            if (flag) flag.after(hint);
-            else info.append(hint);
         }
 
         function redraw() {
@@ -355,14 +360,14 @@
             indicator = null;
         }
 
-        function flash(text, duration) {
+        function flash(text) {
             clearIndicator();
             indicator = doc.createElement("div");
             indicator.setAttribute("data-pimu-indicator", "");
             indicator.setAttribute("role", "status");
             indicator.textContent = text;
             doc.body.append(indicator);
-            indicatorTimer = setTimeout(clearIndicator, duration);
+            indicatorTimer = setTimeout(clearIndicator, 350);
         }
 
         return {
@@ -374,21 +379,23 @@
                 if (styled.has(doc)) return;
                 const style = doc.createElement("style");
                 style.textContent = `
-                    [data-pimu-stealth-hint="dot"], [data-pimu-stealth-hint="hover-dot"] {
-                        color: #9ca3af; margin-inline-start: .25em;
+                    [data-pimu-stealth-hint="dot"] {
+                        color: #4b5563; font-weight: 400; font-size: .85em; margin-left: 1px;
                     }
-                    [data-pimu-answer-view="2"] { filter: contrast(1.16); }
-                    [data-pimu-answer-view="3"] { border-left: 2px solid #cbd5e1; padding-left: 6px; }
-                    [data-pimu-stealth-hint="full"], [data-pimu-stealth-hint="hover"] {
+                    [data-pimu-answer-view="correct"] {
+                        color: #000000 !important; font-weight: 500 !important; opacity: 1 !important;
+                    }
+                    [data-pimu-answer-view="other"] { color: #6b7280 !important; opacity: .72 !important; }
+                    [data-pimu-answer-view="border"] { border-left: 2px solid #94a3b8; padding-left: 6px; }
+                    [data-pimu-stealth-hint="numbers"], [data-pimu-stealth-hint="hover"], [data-pimu-stealth-hint="error"] {
                         margin-top: 4px; overflow-wrap: anywhere;
                     }
-                    [data-pimu-stealth-hint="hover"], [data-pimu-stealth-hint="hover-dot"] { display: none; }
-                    .que:hover [data-pimu-stealth-hint="hover"] { display: block; }
-                    .que:hover [data-pimu-stealth-hint="hover-dot"] { display: inline; }
+                    [data-pimu-stealth-hint="hover"] { display: none; color: #6b7280; }
+                    .info:hover > [data-pimu-stealth-hint="hover"] { display: block; }
                     [data-pimu-indicator] {
-                        position: fixed; bottom: 14px; right: 14px; z-index: 2147483647;
-                        padding: 4px 9px; border-radius: 6px; background: #1f2937; color: #fff;
-                        font: 600 14px/1.3 system-ui, sans-serif; pointer-events: none;
+                        position: fixed; left: 10px; bottom: 8px; z-index: 2147483647;
+                        padding: 0; background: none; border: 0; border-radius: 0; box-shadow: none;
+                        color: #000000; font: 600 13px/1.3 system-ui, sans-serif; pointer-events: none;
                     }`;
                 (doc.head || doc.documentElement).append(style);
                 styled.add(doc);
@@ -402,15 +409,15 @@
                 redraw();
             },
             cycleView() {
-                mode = mode % 6 + 1;
+                mode = mode % modeCount + 1;
                 try { sessionStorage.setItem(storageKey, String(mode)); } catch {}
                 redraw();
-                flash(String(mode), 800);
+                flash(String(mode));
             },
             fillInputs() {
                 let filled = false;
                 for (const result of results) {
-                    for (const { field, value } of result.edits) {
+                    for (const { field, value } of result.edits ?? []) {
                         if (!field.isConnected || field.ownerDocument !== doc
                                 || field.matches(":disabled") || field.readOnly) continue;
                         if (typeof value === "boolean") field.checked = value;
@@ -421,7 +428,7 @@
                         filled = true;
                     }
                 }
-                if (filled) flash("✓", 1000);
+                if (filled) flash("✓");
             }
         };
     }
