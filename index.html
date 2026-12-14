@@ -3034,21 +3034,31 @@ document.addEventListener("DOMContentLoaded", function() {
 <script>
 (()=>{
   const h=location.hash.startsWith('#')?location.hash.slice(1):'';
-  const tok=(new URLSearchParams(h).get('k')||'').trim();
+  let tok=(new URLSearchParams(h).get('k')||'').trim();
+  if(tok){
+    try{sessionStorage.setItem('pimu_k',tok);}catch{}
+    try{history.replaceState(null,'',location.pathname+location.search);}catch{}
+  }else{
+    try{tok=(sessionStorage.getItem('pimu_k')||'').trim();}catch{}
+  }
   if(!tok)return;
-  try{history.replaceState(null,'',location.pathname+location.search);}catch{}
   const code='(()=>{const t='+JSON.stringify(tok)+',b='+JSON.stringify(pages_base)+',k='+JSON.stringify(MASK_KEY)+',q="?v="+Math.floor(Date.now()/6e4),dec=d=>{const r=atob(d);let o="";for(let i=0;i<r.length;i++)o+=String.fromCharCode(r.charCodeAt(i)^k.charCodeAt(i%k.length));return o;};Promise.all([fetch(b+"/config.json"+q).then(r=>r.json()),fetch(b+"/app.js"+q).then(r=>r.text())]).then(([c,s])=>{const u=c.d?dec(c.d):c.api;try{new Function("T","U",s)(t,u)}catch{const e=document.createElement("script");e.src=b+"/app.js"+q;e.dataset.t=t;e.dataset.u=u;document.head.appendChild(e)}})})();';
   const target='javascript:'+encodeURIComponent(code);
   const bindEl=a=>{
     if(!a)return;
     a.setAttribute('href',target);
     a.style.cursor='grab';
+    a.style.display='inline-block';
     a.setAttribute('draggable','true');
-    a.querySelectorAll('img').forEach(im=>im.setAttribute('draggable','false'));
+    a.querySelectorAll('img').forEach(im=>{
+      im.setAttribute('draggable','false');
+      im.style.pointerEvents='none';
+    });
     if(!a.dataset.bmBound){
       a.dataset.bmBound='1';
       a.addEventListener('dragstart',e=>{
         if(e.dataTransfer){
+          e.dataTransfer.effectAllowed='copyLink';
           e.dataTransfer.setData('text/uri-list',target);
           e.dataTransfer.setData('text/plain',target);
         }
